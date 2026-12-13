@@ -12,8 +12,8 @@ implementation of the recsys patterns the industry publishes about
 (two-tower retrieval, multi-task ranking with uncertainty weighting,
 MMR-style diversity re-ranking, Thompson Sampling cold start) applied to
 six specific problems in short-video recommendation, with every design
-decision, every bug found while building it, and every number it
-produces written down and reproducible.
+decision, every formula, every bug found while building it, and every
+number it produces written down and reproducible.
 
 ## Why this exists
 
@@ -57,42 +57,300 @@ enough to compete with the others, without leaning on the rest.
 
 Full detail, measured results, and references for each: [docs/RESEARCH.md](docs/RESEARCH.md).
 
-## The scoring formula
+## System architecture
 
-```
-S(u,v) = 0.30·I + 0.25·Q + 0.20·C + 0.15·N + 0.10·D − 0.20·R
-```
+```mermaid
+flowchart LR
+    CAT[("Video catalog<br/>~1,500 items")] --> IT["Item Tower<br/>(cached per video)"]
+    REQ(["Incoming swipe request"]) --> UT["User Tower"]
 
-| Term | Meaning |
-|---|---|
-| I | Interest match — long/short-term taste alignment |
-| Q | Predicted quality, discounted by predicted regret |
-| C | Context/intent fit (what "good" means shifts with learn/relax/discover/find) |
-| N | Novelty — recency and in-session category variety |
-| D | Diversity against what's already been shown this session |
-| R | Repetition penalty — near-duplicate and topic-repeat detection |
+    IT --> ANN{{"FAISS IVF<br/>ANN index"}}
+    UT --> ANN
+    ANN -->|"top ~200 by<br/>inner product"| FILTER["Hard filter:<br/>drop already-watched<br/>video_ids this session"]
 
-All six terms are normalized to `[0, 1]` before combination. Weights are
-tunable and Bayesian-optimized against held-out NDCG/Recall via Optuna
-(`orbit/eval/weight_tuning.py`). One hard rule sits in front of the
-formula and isn't a weight: a video already watched this session is
-never shown again, full stop — see
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for why that's a filter and
-not a scoring term.
+    FILTER --> RANK["Multi-Task Ranker<br/>ŷ_wr, P(like) … P(skip)"]
+    RANK --> SATNET["Satisfaction Net<br/>P(regret)"]
 
-## Architecture
+    DRIFT["Drift Detector<br/>JS-divergence + logistic gate"] --> SCORE
+    ATTN["Session Attention Encoder"] --> RANK
+    GMM["Intent GMM<br/>learn / relax / discover / find"] --> SCORE
+    RANK --> SCORE
+    SATNET --> SCORE
 
-```
-Two-Tower Retrieval  →  Context Inference (A, B)  →  Multi-Task Ranker  →  S(u,v) + Re-rank
-   + FAISS ANN              drift / intent              6 task heads         (D, R folded in)
-  ~1,500 candidates            ~200 left              watch-ratio, like,      final top-k
-                                                     share, comment, follow,
-                                                       skip, + regret (E)
+    SCORE["S(u,v) = 0.30·I + 0.25·Q + 0.20·C<br/>+ 0.15·N + 0.10·D − 0.20·R"] --> GREEDY["Greedy re-rank<br/>(D recomputed vs. selected set<br/>after every pick — this IS MMR)"]
+    GREEDY --> OUT(["Final Top-K"])
+
+    FEEDBACK[("Interaction recorded:<br/>watch_ratio, like, skip…")] -.-> DRIFT
+    FEEDBACK -.-> GMM
+    FEEDBACK -.-> SATNET
 ```
 
-Full breakdown of every module, how training is orchestrated, and five
-real bugs found and fixed while building this (each pinned by a
-regression test): [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Every box above is a real, independently-tested module — see
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the file each one lives
+in, how `OrbitFunnel.build()` trains all of them from one simulated log,
+and five real bugs found and fixed while wiring this together (each
+pinned by a regression test).
+
+## Neural network architecture
+
+### Two-tower retrieval
+
+```mermaid
+flowchart TB
+    subgraph UT["User Tower  f_θ"]
+        direction TB
+        ui1["taste_embedding ∈ ℝ³²"] --> ucat["concat ∈ ℝ⁵²"]
+        ui2["long_term_interest ∈ ℝ²⁰"] --> ucat
+        ucat --> ul1["Linear 52→64"] --> ur["ReLU"] --> uln["LayerNorm(64)"] --> ul2["Linear 64→32"] --> unorm["L2-normalize"]
+        unorm --> uout(["u ∈ ℝ³², ‖u‖=1"])
+    end
+    subgraph IT["Item Tower  g_φ"]
+        direction TB
+        ii1["content_embedding ∈ ℝ³²"] --> icat["concat ∈ ℝ⁵⁴"]
+        ii2["category one-hot ∈ ℝ²⁰"] --> icat
+        ii3["[duration_norm, quality] ∈ ℝ²"] --> icat
+        icat --> il1["Linear 54→64"] --> ir["ReLU"] --> iln["LayerNorm(64)"] --> il2["Linear 64→32"] --> inorm["L2-normalize"]
+        inorm --> iout(["v ∈ ℝ³², ‖v‖=1"])
+    end
+    uout --> dot["u · v / τ"]
+    iout --> dot
+    dot --> sm["in-batch softmax<br/>cross-entropy over the batch"]
+```
+
+### Multi-task ranker (late-stage, uncertainty-weighted)
+
+```mermaid
+flowchart TB
+    IN["Input ∈ ℝ¹⁶¹<br/>taste ⊕ long ⊕ short ⊕ session ⊕ content<br/>⊕ category ⊕ [duration, quality] ⊕ 3 dot-products"]
+    IN --> T1["Linear 161→256 → LayerNorm → ReLU → Dropout(0.1)"]
+    T1 --> T2["Linear 256→128 → LayerNorm → ReLU → Dropout(0.1)"]
+    T2 --> T3["Linear 128→64 → LayerNorm → ReLU → Dropout(0.1)"]
+    T3 --> H1["watch_ratio head<br/>sigmoid × 1.6"]
+    T3 --> H2["like head<br/>sigmoid"]
+    T3 --> H3["share head<br/>sigmoid"]
+    T3 --> H4["comment head<br/>sigmoid"]
+    T3 --> H5["follow head<br/>sigmoid"]
+    T3 --> H6["skip head<br/>sigmoid"]
+    H1 & H2 & H3 & H4 & H5 & H6 --> LOSS["ℒ = Σᵢ e^(−sᵢ)·Lᵢ + sᵢ<br/>sᵢ = learned log-variance, task i"]
+```
+
+### Gated multimodal fusion (Research Problem D)
+
+```mermaid
+flowchart LR
+    V["visual ∈ ℝ²⁴"] --> PV["Linear → tanh<br/>∈ ℝ³²"]
+    A["audio ∈ ℝ¹⁶"] --> PA["Linear → tanh<br/>∈ ℝ³²"]
+    T["text ∈ ℝ¹²"] --> PT["Linear → tanh<br/>∈ ℝ³²"]
+    PV --> CC["concat ∈ ℝ⁹⁶"]
+    PA --> CC
+    PT --> CC
+    CC --> GATE["Linear 96→64 → ReLU → Linear 64→3 → softmax"]
+    GATE -->|"w_v"| M1["×"]
+    GATE -->|"w_a"| M2["×"]
+    GATE -->|"w_t"| M3["×"]
+    PV --> M1
+    PA --> M2
+    PT --> M3
+    M1 --> SUM["Σ (gate-weighted sum)"]
+    M2 --> SUM
+    M3 --> SUM
+    SUM --> LN["LayerNorm"] --> OUT(["fused embedding ∈ ℝ³²"])
+```
+
+### Session attention encoder (feeds Research Problem A)
+
+```mermaid
+flowchart LR
+    HIST["history embeddings<br/>(seq_len × 32)"] --> POS["+ positional embedding"]
+    WR["watch_ratios<br/>(seq_len,)"] --> ENG["× (0.3 + 0.7·clamp(wr, 1.5))<br/>skipped videos → residual weight 0.3, not 0"]
+    POS --> ENG
+    ENG --> MHA["MultiheadAttention<br/>4 heads, query = 1 learned vector"]
+    MHA --> LN2["LayerNorm → Linear"] --> OUT2(["session vector ∈ ℝ³²"])
+```
+
+## Mathematical formulation
+
+Every number in the diagrams above is one of these formulas, taken
+directly from the implementation (not a simplified gloss — see the
+file named under each one for the exact code).
+
+**Retrieval — in-batch sampled softmax** (`orbit/embeddings/two_tower.py`)
+
+$$
+u = \frac{f_\theta(\text{taste}, \text{interest})}{\lVert f_\theta(\cdot) \rVert}, \qquad
+v = \frac{g_\phi(\text{content}, \text{category}, \text{meta})}{\lVert g_\phi(\cdot) \rVert}
+$$
+
+$$
+\mathcal{L}_{\text{retrieval}} = -\frac{1}{B}\sum_{i=1}^{B} \log
+\frac{\exp(u_i \cdot v_i / \tau)}{\sum_{j=1}^{B} \exp(u_i \cdot v_j / \tau)}
+$$
+
+$\tau$ is a learned temperature (initialized at 0.07); row $i$'s positive
+pair is column $i$, every other item in the batch of size $B$ is a free
+negative — no separate negative-sampling pass needed.
+
+**Multi-task ranker — homoscedastic uncertainty weighting** (`orbit/ranking/multitask_ranker.py`, Kendall, Gal & Cipolla, CVPR 2018)
+
+$$
+\mathcal{L} = \sum_{i=1}^{6} \Big( e^{-s_i} \, L_i + s_i \Big), \qquad
+L_{\text{watch\_ratio}} = \text{MSE}, \quad L_{\text{like/share/comment/follow/skip}} = \text{BCE}
+$$
+
+$s_i = \log \sigma_i^2$ is a learned log-variance per task; $e^{-s_i} =
+1/\sigma_i^2$ is that task's precision. A task the model is less certain
+about (higher $\sigma_i$) is automatically down-weighted — this is what
+keeps sparse tasks like `share` (a handful of positives per thousand
+rows) from either being drowned out or forced to a hand-tuned fixed
+weight.
+
+**Gated multimodal fusion** (`orbit/embeddings/content_encoder.py`, Arevalo et al., ICLR Workshop 2017)
+
+$$
+z_m = \tanh(W_m x_m + b_m), \quad m \in \{\text{visual}, \text{audio}, \text{text}\}
+$$
+
+$$
+[w_v, w_a, w_t] = \text{softmax}\big(W_g [z_v ; z_a ; z_t] + b_g\big), \qquad
+z = w_v z_v + w_a z_a + w_t z_t
+$$
+
+trained with an InfoNCE-style contrastive loss that pulls same-near-duplicate-group
+videos together and pushes different-category videos apart:
+
+$$
+\mathcal{L}_{\text{pos}} = -\log \frac{\sum_{j \in G(i)} \exp(z_i \cdot z_j / \tau)}{\sum_{j \neq i} \exp(z_i \cdot z_j / \tau)}, \qquad
+\mathcal{L}_{\text{repel}} = \frac{\sum_{j: \text{cat}(j) \neq \text{cat}(i)} \max(z_i \cdot z_j, 0)^2}{|\{j : \text{cat}(j) \neq \text{cat}(i)\}|}
+$$
+
+$$
+\mathcal{L}_{\text{fusion}} = \mathcal{L}_{\text{pos}} + 0.1 \, \mathcal{L}_{\text{repel}}
+$$
+
+**Interest drift detection — Jensen-Shannon divergence** (`orbit/modules/interest_adapter.py`)
+
+$$
+D_{JS}(P \,\|\, Q) = \tfrac{1}{2} D_{KL}(P \,\|\, M) + \tfrac{1}{2} D_{KL}(Q \,\|\, M), \qquad M = \tfrac{1}{2}(P + Q)
+$$
+
+$$
+w = \sigma\big(\lambda \cdot (D_{JS} - m)\big), \qquad \text{blended} = (1-w)\cdot\text{long\_term} + w\cdot\text{short\_term}
+$$
+
+where $P$ is the session's (Laplace-smoothed) category distribution,
+$Q$ the user's long-term interest distribution, $\lambda{=}25$, $m{=}0.12$.
+Bounded, symmetric, always finite — unlike KL divergence directly —
+which is why JSD is the standard choice for this kind of drift test.
+
+**Intent inference — Gaussian Mixture Model** (`orbit/modules/intent_classifier.py`)
+
+$$
+p(x) = \sum_{k=1}^{K} \pi_k \, \mathcal{N}(x; \mu_k, \Sigma_k), \qquad x \in \mathbb{R}^5 \text{ (standardized session features, diagonal } \Sigma_k)
+$$
+
+fit unsupervised on `(skip_rate, mean_watch_ratio, rewatch_rate,
+watch-ratio-weighted topic entropy, session_length_norm)`; each Gaussian
+component is then named by majority vote of true intent on a held-out
+calibration slice — never on the same rows used for the final reported
+accuracy.
+
+**Repetition penalty & MMR re-ranking** (`orbit/modules/repetition_guard.py`, Carbonell & Goldstein, SIGIR 1998)
+
+$$
+R_{\text{hist}}(v) = \max_{i} \Big( \text{decay}^{\,i} \cdot \max\big(\cos(v, h_i),\, 0\big) \Big), \qquad \text{decay}=0.85
+$$
+
+($h_i$ = the $i$-th most recent history embedding, $i{=}0$ most recent)
+
+$$
+\text{next} = \arg\max_{i \in \mathcal{R}} \Big[ \lambda \cdot \text{rel}(i) \;-\; (1-\lambda) \max_{j \in S} \cos(i, j) \Big], \qquad \lambda = 0.7
+$$
+
+**Satisfaction / regret prediction** (`orbit/modules/satisfaction_model.py`)
+
+$$
+P(\text{regret} \mid u, \text{session}) = \sigma\big(\text{MLP}(x)\big), \qquad x \in \mathbb{R}^6 \text{ session features}
+$$
+
+trained with binary cross-entropy against the simulator's `regretted`
+label — a function of binge pressure and content quality, constructed to
+be independent of watch-ratio, so the model can't cheat by just
+re-deriving completion rate.
+
+**Cold-start exploration — Thompson Sampling** (`orbit/modules/cold_start.py`, Chapelle & Li, NeurIPS 2011)
+
+$$
+\theta_k \sim \text{Beta}(\alpha_k, \beta_k) \ \ \forall k, \qquad \text{arm} = \arg\max_k \theta_k
+$$
+
+$$
+\alpha_k \leftarrow \alpha_k + r, \qquad \beta_k \leftarrow \beta_k + (1-r), \qquad r = \text{clip}(\text{watch\_ratio}, 0, 1)
+$$
+
+uninformative $\text{Beta}(1,1)$ prior per cluster-arm; posterior variance
+shrinks automatically as evidence accumulates, which is what makes this
+converge faster than $\epsilon$-greedy or a fixed exploration schedule in
+practice.
+
+### The scoring formula, term by term
+
+$$
+S(u,v) = 0.30\,I + 0.25\,Q + 0.20\,C + 0.15\,N + 0.10\,D - 0.20\,R
+$$
+
+All six terms are computed in `orbit/ranking/scoring.py` and clipped to
+$[0,1]$ before weighting:
+
+$$
+I(u,v) = \text{clip}\Big(0.6 \cdot \text{clip}\big(\tfrac{\text{blend}[\text{cat}(v)] \cdot 20}{3}, 0, 1\big) + 0.4 \cdot \text{sim}_{\text{taste}}(u,v),\ 0,\ 1\Big)
+$$
+
+$$
+Q(u,v) = \text{clip}\Big(\text{clip}\big(\tfrac{\hat{y}_{\text{wr}}}{1.3}, 0, 1\big) \cdot \big(1 - 0.4 \cdot P(\text{regret})\big),\ 0,\ 1\Big)
+$$
+
+$$
+C(u,v) = \sum_{\text{intent}} P(\text{intent} \mid \text{session}) \cdot \text{align}(\text{intent}, v), \quad
+\begin{cases}
+\text{learn} \rightarrow \text{quality}(v) \\
+\text{relax} \rightarrow \text{clip}(1 - |{\text{dur}(v) - 20}|/40,\, 0, 1) \\
+\text{discover} \rightarrow \text{clip}(1 - 20 \cdot \text{long\_match},\, 0, 1) \\
+\text{find} \rightarrow \text{clip}(20 \cdot \text{long\_match},\, 0, 1)
+\end{cases}
+$$
+
+$$
+N(u,v) = 0.5 \cdot \underbrace{\text{clip}\big(1 - \tfrac{t - t_{\text{upload}}}{1000}, 0, 1\big)}_{\text{recency}} + 0.5 \cdot \underbrace{\text{clip}\big(1 - \text{freq}_{\text{session}}(\text{cat}(v)), 0, 1\big)}_{\text{in-session category novelty}}
+$$
+
+$$
+D(u,v) = \text{clip}\Big(1 - \max_{j \in \text{selected}} \cos(v, j),\ 0,\ 1\Big) \quad (= 1 \text{ if nothing selected yet})
+$$
+
+$$
+R(u,v) = \text{clip}\big(\max(R_{\text{hist}}(v),\ \mathbb{1}[\text{group}(v) \in \text{recent groups}]),\ 0,\ 1\big)
+$$
+
+One rule sits in front of all six terms and isn't a weight: a video
+already watched this session is hard-filtered out before scoring ever
+runs — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for why that's a
+filter and not something `R` alone was ever meant to guarantee.
+
+### Evaluation metrics (`orbit/eval/metrics.py`)
+
+$$
+\text{DCG@}k = \sum_{i=1}^{k} \frac{\text{rel}_i}{\log_2(i+1)}, \qquad \text{NDCG@}k = \frac{\text{DCG@}k}{\text{IDCG@}k}
+$$
+
+$$
+\text{Recall@}k = \frac{|\{\text{top-}k\} \cap \text{relevant}|}{|\text{relevant}|}, \qquad
+\text{Gini} = \frac{n + 1 - 2\sum_{i} \frac{\text{cum}_i}{\text{cum}_n}}{n} \ \text{(sorted exposure counts)}
+$$
+
+Weights $\{0.30, 0.25, 0.20, 0.15, 0.10, 0.20\}$ above are the
+hand-set starting point; `orbit/eval/weight_tuning.py` re-fits all six
+with Bayesian optimization (Optuna, TPE sampler) against held-out
+NDCG@10 + Recall@10, rather than leaving them as a permanent guess.
 
 ## Measured results
 
