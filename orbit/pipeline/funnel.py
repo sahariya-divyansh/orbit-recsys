@@ -264,6 +264,47 @@ class OrbitFunnel:
         }
         return ranked, diagnostics
 
+    def predict_watch_ratios(self, user: User, videos: list[Video]) -> dict[int, float]:
+        """The ranker's raw predicted watch-ratio for a batch of specific
+        (user, video) pairs, in the user's *current* session context —
+        independent of whether any of `videos` were ever retrieved as
+        candidates. One batched forward pass for the whole list.
+
+        Used by `orbit/eval/off_policy.py` as the reward model `r_hat` in
+        its doubly-robust estimator: off-policy evaluation needs to score
+        the *actually-logged* video (which the uniform random logging
+        policy could have drawn from anywhere in the catalog, almost
+        certainly not from whatever ORBIT would itself have retrieved),
+        not just the videos that happen to already be in a candidate
+        list."""
+        if not videos:
+            return {}
+        state = self.sessions.setdefault(user.user_id, SessionState())
+        blended_interest, _ = self.interest_adapter.current_blend(
+            user.user_id, user.long_term_interest, user.short_term_interest
+        )
+        hist_tail = state.history_embeddings[-10:]
+        wr_tail = state.watch_ratios[-10:]
+        session_vec = self.interest_adapter.session_embedding(
+            np.stack(hist_tail) if hist_tail else np.zeros((0, 32)), np.array(wr_tail)
+        )
+        with torch.no_grad():
+            feats = []
+            for v in videos:
+                cat_oh = F.one_hot(torch.tensor(v.category), NUM_CATEGORIES).numpy()
+                feats.append(
+                    build_ranker_features(
+                        user.taste_embedding, user.long_term_interest, blended_interest, session_vec,
+                        v.content_embedding, cat_oh, v.duration_sec / 90.0, v.quality, v.category,
+                    )
+                )
+            preds = self.ranker(torch.tensor(np.stack(feats), dtype=torch.float32))
+        return {v.video_id: float(preds["watch_ratio"][i]) for i, v in enumerate(videos)}
+
+    def predict_watch_ratio(self, user: User, video: Video) -> float:
+        """Single-item convenience wrapper around `predict_watch_ratios`."""
+        return self.predict_watch_ratios(user, [video])[video.video_id]
+
     def record_feedback(self, user: User, video: Video, interaction) -> None:
         state = self.sessions.setdefault(user.user_id, SessionState())
         state.history_video_ids.append(video.video_id)

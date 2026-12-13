@@ -154,3 +154,27 @@ def comparison_bar(results, metric: str, title: str) -> go.Figure:
     colors = ["#38bdf8" if m == "orbit" else "#64748b" for m in methods]
     fig = go.Figure(go.Bar(x=methods, y=values, marker_color=colors, text=[f"{v:.3f}" for v in values], textposition="outside"))
     return _base_layout(fig, title, height=320)
+
+
+def off_policy_bar(naive_value: float, results: list, title: str = "Off-policy value estimate (IPS / doubly robust)") -> go.Figure:
+    """One bar per estimator, with a 95% bootstrap confidence interval as
+    an error bar, plus a reference line for the raw logging policy's own
+    average — the floor any of these should clear."""
+    labels = [r.method for r in results]
+    points = [r.point for r in results]
+    err_plus = [max(0.0, r.ci_high - r.point) for r in results]
+    err_minus = [max(0.0, r.point - r.ci_low) for r in results]
+    colors = ["#34d399" if "doubly robust" in m else ("#38bdf8" if "ORBIT" in m else "#64748b") for m in labels]
+
+    fig = go.Figure(
+        go.Bar(
+            x=labels,
+            y=points,
+            marker_color=colors,
+            error_y=dict(type="data", symmetric=False, array=err_plus, arrayminus=err_minus, color=MUTED),
+            text=[f"{p:.3f}" for p in points],
+            textposition="outside",
+        )
+    )
+    fig.add_hline(y=naive_value, line_dash="dot", line_color=MUTED, annotation_text="logging policy (uniform random)", annotation_font_color=MUTED)
+    return _base_layout(fig, title, height=380)

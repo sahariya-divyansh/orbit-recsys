@@ -68,12 +68,68 @@ class TwoTowerModel(nn.Module):
         v = self.item_tower(*item_feats)
         return u, v
 
-    def in_batch_loss(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    def in_batch_loss(self, u: torch.Tensor, v: torch.Tensor, v_hard_neg: torch.Tensor | None = None) -> torch.Tensor:
         """Sampled softmax over in-batch negatives: for row i, column i is
-        the positive, every other column in the batch is a negative."""
-        logits = (u @ v.T) / self.temperature.clamp(min=1e-3)
+        the positive, every other column in the batch is a negative.
+
+        `v_hard_neg`, if given, is a small set of item embeddings mined
+        from the current model (see `mine_hard_negatives` below) and
+        appended as *extra* columns shared by every row — on top of the
+        random in-batch negatives, not instead of them. Random negatives
+        are overwhelmingly easy (a cooking video vs. a random dashcam
+        clip) and stop teaching the model much after the first few
+        epochs; mixing in a few genuinely similar-looking negatives is
+        what Huang et al.'s embedding-based-retrieval writeup (Facebook,
+        KDD 2020) describes doing for exactly this reason."""
+        all_v = v if v_hard_neg is None else torch.cat([v, v_hard_neg], dim=0)
+        logits = (u @ all_v.T) / self.temperature.clamp(min=1e-3)
         labels = torch.arange(u.size(0), device=u.device)
         return F.cross_entropy(logits, labels)
+
+
+def mine_hard_negatives(
+    model: TwoTowerModel,
+    catalog_videos: list,
+    n_pivots: int = 6,
+    n_neighbors: int = 8,
+    pool_sample: int = 400,
+    rng: np.random.Generator | None = None,
+):
+    """Global hard-negative mining (FaceNet-style semi-hard mining, adapted
+    to retrieval): sample a pool of the catalog, embed it with the
+    *current* item tower, pick a few random pivot items, and take each
+    pivot's current nearest neighbors as the hard-negative set for the
+    next training window. These are refreshed periodically (not every
+    step) since mining needs a forward pass over the sampled pool and the
+    model only changes slowly within a few epochs.
+
+    Returns the list of `Video` objects to use as hard negatives (caller
+    turns them into features/embeddings — kept decoupled from torch here
+    so this function has no gradient-tracking side effects)."""
+    rng = rng or np.random.default_rng()
+    pool_idx = rng.choice(len(catalog_videos), size=min(pool_sample, len(catalog_videos)), replace=False)
+    pool = [catalog_videos[i] for i in pool_idx]
+
+    model.eval()
+    with torch.no_grad():
+        feats = batch_item_features(pool)
+        vecs = model.item_tower(*feats).numpy()
+
+    n_pivots = min(n_pivots, len(pool))
+    pivot_idx = rng.choice(len(pool), size=n_pivots, replace=False)
+    hard_video_ids: dict[int, object] = {}
+    for p in pivot_idx:
+        sims = vecs @ vecs[p]
+        order = np.argsort(-sims)
+        taken = 0
+        for j in order:
+            if j == p:
+                continue
+            hard_video_ids[pool[j].video_id] = pool[j]
+            taken += 1
+            if taken >= n_neighbors:
+                break
+    return list(hard_video_ids.values())
 
 
 def build_user_features(user, device="cpu"):

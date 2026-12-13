@@ -21,6 +21,7 @@ from dashboard import diagrams  # noqa: E402
 from orbit.data.schema import INTENTS  # noqa: E402
 from orbit.data.simulator import ShortVideoWorld, WorldConfig  # noqa: E402
 from orbit.embeddings.content_encoder import GatedMultimodalFusion, extract_modalities  # noqa: E402
+from orbit.eval.off_policy import run_off_policy_comparison  # noqa: E402
 from orbit.eval.offline_eval import run_comparison, split_users  # noqa: E402
 from orbit.pipeline.funnel import OrbitFunnel  # noqa: E402
 from orbit.ranking.scoring import DEFAULT_WEIGHTS  # noqa: E402
@@ -51,6 +52,11 @@ def build_everything(num_videos: int, num_users: int, num_sessions: int, swipes:
 @st.cache_data(show_spinner="Running ORBIT vs. popularity-baseline comparison...")
 def run_eval(_world, _funnel, _eval_users, pool_size, k, probes, warmup, cache_key):
     return run_comparison(_world, _funnel, _eval_users, pool_size=pool_size, k=k, probes=probes, warmup_swipes=warmup)
+
+
+@st.cache_data(show_spinner="Simulating fresh uniform-logged sessions and estimating off-policy value (IPS / doubly robust)...")
+def run_off_policy_eval(_world, _funnel, _eval_users, k, swipes_per_session, n_boot, cache_key):
+    return run_off_policy_comparison(_world, _funnel, _eval_users, k=k, swipes_per_session=swipes_per_session, n_boot=n_boot)
 
 
 with st.sidebar:
@@ -259,3 +265,28 @@ with tab_eval:
         col_default, col_tuned = st.columns(2)
         col_default.json(DEFAULT_WEIGHTS)
         col_tuned.json({k: round(v, 3) for k, v in best_params.items()})
+
+    st.markdown("---")
+    st.subheader("Off-policy (counterfactual) evaluation")
+    st.caption(
+        "The comparison above needs the simulator's oracle to grade relevance — honest here *because* this is a "
+        "simulator, but a real system has no oracle. This section instead uses only the fact that training logs "
+        "come from a **known** (literally uniform-random) logging policy to estimate ORBIT's value with "
+        "Inverse Propensity Scoring and a Doubly-Robust estimator (Li et al. 2011 / Dudik et al. 2011) — the "
+        "actual method a real team would reach for. See docs/RESEARCH.md for why matches are rare (and CIs wide) "
+        "at this catalog size, and why doubly-robust fixes that."
+    )
+    op_users = st.slider("Eval users to simulate", 5, 40, 15)
+    op_swipes = st.slider("Swipes per simulated session", 4, 20, 8)
+    if st.button("📡 Run off-policy evaluation"):
+        op_result = run_off_policy_eval(
+            world, funnel, eval_users[:op_users], k=10, swipes_per_session=op_swipes, n_boot=500,
+            cache_key=f"{num_videos}-{num_users}-{seed}-{op_users}-{op_swipes}",
+        )
+        results = [op_result["popularity_ips"], op_result["orbit_ips"], op_result["orbit_doubly_robust"]]
+        st.plotly_chart(diagrams.off_policy_bar(op_result["naive_logging_policy_value"], results), width="stretch")
+        cols = st.columns(4)
+        cols[0].metric("Catalog size (N)", op_result["catalog_size"])
+        cols[1].metric("Swipes simulated", op_result["n_swipes"])
+        cols[2].metric("Match propensity (k/N)", f"{10/op_result['catalog_size']:.2%}")
+        cols[3].metric("ORBIT matches", op_result["orbit_ips"].n_matched)

@@ -27,6 +27,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from orbit.data.schema import EMBED_DIM, NUM_CATEGORIES
 
@@ -118,7 +119,75 @@ class MultiTaskRanker(nn.Module):
         return total, {"raw": {k: float(v.item()) for k, v in raw_losses.items()}, "weighted": {k: float(v.item()) for k, v in per_task_weighted.items()}}
 
 
-def train_ranker(features: np.ndarray, targets: dict[str, np.ndarray], epochs: int = 40, lr: float = 1e-3, seed: int = 1, batch_size: int = 256):
+def pairwise_ranking_accuracy(pred_watch_ratio: torch.Tensor, watch_ratio_target: torch.Tensor, session_ids: torch.Tensor, margin_eps: float = 1e-3) -> float:
+    """Human-readable companion to `bpr_pairwise_loss`: of all same-session
+    pairs with a real watch-ratio difference, what fraction did the model
+    rank in the correct relative order? 0.5 = coin flip, 1.0 = perfect
+    ordering. Unlike the BPR loss value itself (which is on an
+    unbounded log-odds scale), this is directly comparable across runs."""
+    n = pred_watch_ratio.shape[0]
+    if n < 2:
+        return float("nan")
+    same_session = session_ids.unsqueeze(0) == session_ids.unsqueeze(1)
+    upper = torch.triu(torch.ones(n, n, dtype=torch.bool, device=pred_watch_ratio.device), diagonal=1)
+    wr_diff = watch_ratio_target.unsqueeze(0) - watch_ratio_target.unsqueeze(1)
+    valid = same_session & upper & (wr_diff.abs() > margin_eps)
+    if not valid.any():
+        return float("nan")
+    pred_diff = pred_watch_ratio.unsqueeze(0) - pred_watch_ratio.unsqueeze(1)
+    correct = (torch.sign(wr_diff) == torch.sign(pred_diff))[valid]
+    return float(correct.float().mean().item())
+
+
+def bpr_pairwise_loss(pred_watch_ratio: torch.Tensor, watch_ratio_target: torch.Tensor, session_ids: torch.Tensor, margin_eps: float = 1e-3) -> torch.Tensor:
+    """Bayesian Personalized Ranking loss (Rendle et al., UAI 2009),
+    restricted to pairs from the *same* session.
+
+    The six task heads above are all pointwise (regress/classify one
+    item at a time), which is the wrong objective for a *ranker* in the
+    strict sense: pointwise losses can be minimized perfectly by a model
+    that gets every item's absolute score slightly wrong but in a way
+    that never flips a single pair's relative order, or can be hurt by a
+    model that nails relative order but is off on scale. BPR instead
+    penalizes the model directly for mis-ordering any two items the same
+    user saw in the same session, using sign(watch_ratio_i - watch_ratio_j)
+    as the ground-truth preference and a logistic loss on the predicted
+    score gap:
+
+        L_BPR = -log sigmoid( sign(wr_i - wr_j) * (pred_i - pred_j) )
+
+    averaged over same-session pairs whose true watch-ratios actually
+    differ (a tied pair carries no ordering signal). This is added as a
+    *small, fixed-weight auxiliary term* on top of the existing
+    uncertainty-weighted pointwise losses in `train_ranker` below, not a
+    replacement — the pointwise heads are what Problem E and the ORBIT
+    scoring formula consume directly, and are already well-tested."""
+    n = pred_watch_ratio.shape[0]
+    if n < 2:
+        return torch.tensor(0.0)
+    same_session = session_ids.unsqueeze(0) == session_ids.unsqueeze(1)
+    upper = torch.triu(torch.ones(n, n, dtype=torch.bool, device=pred_watch_ratio.device), diagonal=1)
+    wr_diff = watch_ratio_target.unsqueeze(0) - watch_ratio_target.unsqueeze(1)
+    valid = same_session & upper & (wr_diff.abs() > margin_eps)
+    if not valid.any():
+        return torch.tensor(0.0)
+
+    pred_diff = pred_watch_ratio.unsqueeze(0) - pred_watch_ratio.unsqueeze(1)
+    sign = torch.sign(wr_diff)
+    pair_losses = -F.logsigmoid(sign * pred_diff)
+    return pair_losses[valid].mean()
+
+
+def train_ranker(
+    features: np.ndarray,
+    targets: dict[str, np.ndarray],
+    epochs: int = 40,
+    lr: float = 1e-3,
+    seed: int = 1,
+    batch_size: int = 256,
+    session_ids: np.ndarray | None = None,
+    bpr_weight: float = 0.3,
+):
     """Mini-batch training, not full-batch, plus early stopping on a
     combined validation score.
 
@@ -155,13 +224,18 @@ def train_ranker(features: np.ndarray, targets: dict[str, np.ndarray], epochs: i
     T_tr = {k: v[:split] for k, v in T.items()}
     T_va = {k: v[split:] for k, v in T.items()}
 
+    sess_tr = sess_va = None
+    if session_ids is not None:
+        sess_t = torch.tensor(session_ids, dtype=torch.long)
+        sess_tr, sess_va = sess_t[:split], sess_t[split:]
+
     # Note: `train_loss`/`val_loss` are the *uncertainty-weighted* objective
     # (Kendall et al.) actually optimized — it includes a `log(sigma)` term
     # per task and can legitimately go negative as the model grows more
     # confident. It is not, by itself, a human-readable "how good is this"
     # number; `val_raw` (per-task MSE/BCE, always >= 0) is what to read for
     # that, and is what the dashboard and eval harness report.
-    history = {"train_loss": [], "val_loss": [], "val_raw": [], "task_weights": [], "best_epoch": None}
+    history = {"train_loss": [], "val_loss": [], "val_raw": [], "task_weights": [], "best_epoch": None, "bpr_loss": [], "val_pairwise_accuracy": []}
     n_train = X_tr.shape[0]
     best_score = float("inf")
     best_state = None
@@ -169,6 +243,7 @@ def train_ranker(features: np.ndarray, targets: dict[str, np.ndarray], epochs: i
         model.train()
         perm = torch.randperm(n_train)
         epoch_losses = []
+        epoch_bpr = []
         for start in range(0, n_train, batch_size):
             idx = perm[start : start + batch_size]
             if len(idx) < 4:
@@ -176,16 +251,25 @@ def train_ranker(features: np.ndarray, targets: dict[str, np.ndarray], epochs: i
             opt.zero_grad()
             preds = model(X_tr[idx])
             loss, _ = model.multitask_loss(preds, {k: v[idx] for k, v in T_tr.items()})
+            if sess_tr is not None:
+                bpr = bpr_pairwise_loss(preds["watch_ratio"], T_tr["watch_ratio"][idx], sess_tr[idx])
+                loss = loss + bpr_weight * bpr
+                epoch_bpr.append(float(bpr.item()))
             loss.backward()
             opt.step()
             epoch_losses.append(float(loss.item()))
         history["train_loss"].append(float(np.mean(epoch_losses)) if epoch_losses else 0.0)
+        history["bpr_loss"].append(float(np.mean(epoch_bpr)) if epoch_bpr else 0.0)
         history["task_weights"].append(torch.exp(-model.log_vars).detach().numpy().tolist())
 
         model.eval()
         with torch.no_grad():
             val_preds = model(X_va)
             val_loss, val_parts = model.multitask_loss(val_preds, T_va)
+            if sess_va is not None:
+                history["val_pairwise_accuracy"].append(
+                    pairwise_ranking_accuracy(val_preds["watch_ratio"], T_va["watch_ratio"], sess_va)
+                )
         history["val_loss"].append(float(val_loss.item()))
         history["val_raw"].append(val_parts["raw"])
 
@@ -205,6 +289,10 @@ def train_ranker(features: np.ndarray, targets: dict[str, np.ndarray], epochs: i
         with torch.no_grad():
             val_preds = model(X_va)
             _, val_parts = model.multitask_loss(val_preds, T_va)
+            if sess_va is not None:
+                history["val_pairwise_accuracy"][-1] = pairwise_ranking_accuracy(
+                    val_preds["watch_ratio"], T_va["watch_ratio"], sess_va
+                )
         history["val_raw"][-1] = val_parts["raw"]
 
     return model, history

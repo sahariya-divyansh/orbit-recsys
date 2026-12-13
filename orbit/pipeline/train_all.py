@@ -26,6 +26,7 @@ from orbit.embeddings.two_tower import (
     TwoTowerModel,
     batch_item_features,
     batch_user_features,
+    mine_hard_negatives,
 )
 from orbit.modules.intent_classifier import IntentInferenceModel, extract_session_features
 from orbit.modules.satisfaction_model import extract_satisfaction_features, train_satisfaction_model
@@ -74,10 +75,29 @@ def simulate_training_logs(
     return logs
 
 
-def train_two_tower_from_logs(world: ShortVideoWorld, logs: list[SessionLog], epochs: int = 80, lr: float = 5e-3):
+def train_two_tower_from_logs(
+    world: ShortVideoWorld,
+    logs: list[SessionLog],
+    epochs: int = 80,
+    lr: float = 5e-3,
+    hard_negative_refresh_every: int = 10,
+    seed: int = 11,
+):
     """Positive pairs = (user, video) where watch_ratio > 0.5 — the
     standard implicit-feedback cutoff. Trained with in-batch sampled
-    softmax (see `orbit/embeddings/two_tower.py`)."""
+    softmax (see `orbit/embeddings/two_tower.py`), with the in-batch
+    random negatives periodically topped up by *mined hard negatives*
+    (`mine_hard_negatives`): every `hard_negative_refresh_every` epochs,
+    a fresh set of items the *current* model already finds confusable is
+    appended to every batch's softmax denominator for the next window.
+
+    This matters for this project specifically because repetition
+    detection (Research Problem C) and retrieval share the same item
+    embedding space — hard negatives are, by construction, the near-
+    duplicate / same-niche items retrieval most needs to learn to tell
+    apart, which random in-batch negatives (almost always from an
+    unrelated category) rarely are."""
+    rng = np.random.default_rng(seed)
     pos_users, pos_videos = [], []
     user_by_id = {u.user_id: u for u in world.users}
     video_by_id = {v.video_id: v for v in world.videos}
@@ -91,12 +111,18 @@ def train_two_tower_from_logs(world: ShortVideoWorld, logs: list[SessionLog], ep
     model = TwoTowerModel()
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     batch_size = 64
-    history = {"loss": []}
+    history = {"loss": [], "hard_negative_pool_size": []}
 
     n = len(pos_users)
+    hard_neg_videos: list = []
     for epoch in range(epochs):
-        perm = np.random.permutation(n)
+        if epoch % hard_negative_refresh_every == 0 and len(world.videos) > 20:
+            hard_neg_videos = mine_hard_negatives(model, world.videos, rng=rng)
+        hard_neg_feats = batch_item_features(hard_neg_videos) if hard_neg_videos else None
+
+        perm = rng.permutation(n)
         epoch_losses = []
+        model.train()
         for start in range(0, n, batch_size):
             idx = perm[start : start + batch_size]
             if len(idx) < 4:
@@ -106,22 +132,30 @@ def train_two_tower_from_logs(world: ShortVideoWorld, logs: list[SessionLog], ep
             uf = batch_user_features(users_b)
             vf = batch_item_features(videos_b)
             u, v = model(uf, vf)
-            loss = model.in_batch_loss(u, v)
+            v_hard = model.item_tower(*hard_neg_feats) if hard_neg_feats is not None else None
+            loss = model.in_batch_loss(u, v, v_hard_neg=v_hard)
             opt.zero_grad()
             loss.backward()
             opt.step()
             epoch_losses.append(float(loss.item()))
         history["loss"].append(float(np.mean(epoch_losses)) if epoch_losses else 0.0)
+        history["hard_negative_pool_size"].append(len(hard_neg_videos))
 
     return model, history, n
 
 
 def train_ranker_from_logs(world: ShortVideoWorld, logs: list[SessionLog], epochs: int = 60):
+    """Each row also records which `SessionLog` (i.e. which simulated
+    session) it came from, as an integer `session_id` — this is what lets
+    `train_ranker`'s auxiliary BPR pairwise loss compare *within-session*
+    watch-ratios only, instead of nonsensically comparing two completely
+    unrelated users' sessions against each other."""
     user_by_id = {u.user_id: u for u in world.users}
     video_by_id = {v.video_id: v for v in world.videos}
     feats, targets = [], {"watch_ratio": [], "like": [], "share": [], "comment": [], "follow": [], "skip": []}
+    session_ids = []
 
-    for slog in logs:
+    for session_idx, slog in enumerate(logs):
         user = user_by_id[slog.user_id]
         long_i, short_i = user.long_term_interest, user.short_term_interest
         for row in slog.rows:
@@ -139,10 +173,11 @@ def train_ranker_from_logs(world: ShortVideoWorld, logs: list[SessionLog], epoch
             targets["comment"].append(float(inter.commented))
             targets["follow"].append(float(inter.followed_creator))
             targets["skip"].append(float(inter.skipped_early))
+            session_ids.append(session_idx)
 
     feats_arr = np.stack(feats)
     targets_arr = {k: np.array(v) for k, v in targets.items()}
-    model, history = train_ranker(feats_arr, targets_arr, epochs=epochs)
+    model, history = train_ranker(feats_arr, targets_arr, epochs=epochs, session_ids=np.array(session_ids))
     return model, history, feats_arr.shape[0]
 
 

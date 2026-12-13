@@ -23,6 +23,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from orbit.data.simulator import ShortVideoWorld, WorldConfig
+from orbit.eval.off_policy import run_off_policy_comparison
 from orbit.eval.offline_eval import run_comparison, split_users
 from orbit.pipeline.funnel import OrbitFunnel
 
@@ -67,7 +68,28 @@ def main():
         cmp_table.add_row(f"[{style}]{r.method}[/{style}]", f"{r.mean_ndcg_at_10:.3f}", f"{r.mean_recall_at_10:.3f}", f"{r.mean_category_entropy:.3f}", f"{r.exposure_gini:.3f}")
     console.print(cmp_table)
 
-    console.print("\n[bold]Live session walkthrough[/bold] (one held-out user, 8 swipes)")
+    console.print("\n[bold]Off-policy (counterfactual) evaluation[/bold] — IPS / doubly-robust, no oracle involved, "
+                  "known-uniform logging propensities only (a slice of held-out users, kept small since this scores "
+                  "every single swipe through the full funnel)")
+    with console.status("Simulating fresh uniform-logged sessions and estimating policy value..."):
+        op_result = run_off_policy_comparison(world, funnel, eval_users[:15], k=10, swipes_per_session=8, n_boot=500)
+
+    op_table = Table(show_header=True, header_style="bold magenta")
+    op_table.add_column("Estimator")
+    op_table.add_column("Point", justify="right")
+    op_table.add_column("95% CI", justify="right")
+    op_table.add_column("# matched / # swipes", justify="right")
+    op_table.add_row("[dim]logging policy (uniform random)[/dim]", f"{op_result['naive_logging_policy_value']:.3f}", "[dim]—[/dim]", f"[dim]{op_result['n_swipes']} / {op_result['n_swipes']}[/dim]")
+    for key in ("popularity_ips", "orbit_ips", "orbit_doubly_robust"):
+        r = op_result[key]
+        style = "bold green" if key == "orbit_doubly_robust" else ("green" if key == "orbit_ips" else "dim")
+        op_table.add_row(f"[{style}]{r.method}[/{style}]", f"{r.point:.3f}", f"[{r.ci_low:.3f}, {r.ci_high:.3f}]", f"{r.n_matched} / {r.n_swipes}")
+    console.print(op_table)
+    console.print(f"[dim]catalog size N={op_result['catalog_size']}, k={op_result['k']} -> match propensity "
+                  f"= k/N = {op_result['k']/op_result['catalog_size']:.1%} per swipe, which is why plain IPS's CI "
+                  f"is much wider than doubly-robust's — see docs/RESEARCH.md.[/dim]\n")
+
+    console.print("[bold]Live session walkthrough[/bold] (one held-out user, 8 swipes)")
     user = eval_users[0]
     ground_truth = funnel.start_session(user)
     console.print(f"[dim]Session ground truth — true intent: {ground_truth['intent']}, "

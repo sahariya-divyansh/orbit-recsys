@@ -131,7 +131,7 @@ flowchart TB
     end
     uout --> dot["u · v / τ"]
     iout --> dot
-    dot --> sm["in-batch softmax<br/>cross-entropy over the batch"]
+    dot --> sm["in-batch softmax<br/>+ periodic hard-negative mining<br/>cross-entropy over batch ∪ hard negatives"]
 ```
 
 ### Multi-task ranker (late-stage, uncertainty-weighted)
@@ -149,6 +149,7 @@ flowchart TB
     T3 --> H5["follow head<br/>sigmoid"]
     T3 --> H6["skip head<br/>sigmoid"]
     H1 & H2 & H3 & H4 & H5 & H6 --> LOSS["ℒ = Σᵢ e^(−sᵢ)·Lᵢ + sᵢ<br/>sᵢ = learned log-variance, task i"]
+    H1 --> BPR["+ 0.3 · BPR pairwise loss<br/>same-session watch_ratio pairs"]
 ```
 
 ### Gated multimodal fusion (Research Problem D)
@@ -207,6 +208,21 @@ $\tau$ is a learned temperature (initialized at 0.07); row $i$'s positive
 pair is column $i$, every other item in the batch of size $B$ is a free
 negative — no separate negative-sampling pass needed.
 
+**Hard-negative mining** (`orbit/embeddings/two_tower.py::mine_hard_negatives`, in the spirit of FaceNet-style semi-hard mining and the embedding-based-retrieval practice from Huang et al., KDD 2020)
+
+$$
+\mathcal{L}_{\text{retrieval}} = -\frac{1}{B}\sum_{i=1}^{B} \log
+\frac{\exp(u_i \cdot v_i / \tau)}{\sum_{j=1}^{B} \exp(u_i \cdot v_j / \tau) \;+\; \sum_{n \in \mathcal{H}} \exp(u_i \cdot v_n / \tau)}
+$$
+
+$\mathcal{H}$ is a shared hard-negative set, refreshed every few epochs by
+re-embedding a sample of the catalog with the *current* towers, picking
+random pivot items, and taking their current nearest neighbors — mixed
+into the softmax denominator on top of (not instead of) the random
+in-batch negatives above, so the model keeps learning from
+similar-but-wrong items long after random negatives stop teaching it
+anything.
+
 **Multi-task ranker — homoscedastic uncertainty weighting** (`orbit/ranking/multitask_ranker.py`, Kendall, Gal & Cipolla, CVPR 2018)
 
 $$
@@ -220,6 +236,23 @@ about (higher $\sigma_i$) is automatically down-weighted — this is what
 keeps sparse tasks like `share` (a handful of positives per thousand
 rows) from either being drowned out or forced to a hand-tuned fixed
 weight.
+
+**Pairwise auxiliary loss — Bayesian Personalized Ranking** (`orbit/ranking/multitask_ranker.py::bpr_pairwise_loss`, Rendle et al., UAI 2009)
+
+$$
+\mathcal{L}_{\text{BPR}} = -\frac{1}{|\mathcal{P}|}\sum_{(i,j) \in \mathcal{P}} \log\sigma\Big(\text{sign}(y_i - y_j)\cdot(\hat{y}_i - \hat{y}_j)\Big), \qquad
+\mathcal{L}_{\text{total}} = \mathcal{L} + 0.3\,\mathcal{L}_{\text{BPR}}
+$$
+
+$\mathcal{P}$ is every pair of candidates from the *same* simulated
+session with a distinguishable ground-truth watch-ratio gap
+($|y_i-y_j|>\epsilon$); $\hat y$ is the predicted watch-ratio. The six
+heads above are all pointwise — each item scored independently — which
+can't distinguish "every score slightly off" from "pairs misordered."
+This small, fixed-weight term penalizes the latter directly, without
+replacing the well-tested pointwise losses. `train_ranker` tracks
+`val_pairwise_accuracy` alongside it: the fraction of same-session pairs
+ranked in the correct relative order (0.5 = random, 1.0 = perfect).
 
 **Gated multimodal fusion** (`orbit/embeddings/content_encoder.py`, Arevalo et al., ICLR Workshop 2017)
 
@@ -369,6 +402,47 @@ hand-set starting point; `orbit/eval/weight_tuning.py` re-fits all six
 with Bayesian optimization (Optuna, TPE sampler) against held-out
 NDCG@10 + Recall@10, rather than leaving them as a permanent guess.
 
+### Off-policy (counterfactual) evaluation (`orbit/eval/off_policy.py`)
+
+The NDCG/Recall comparison above is only trustworthy *because* this is a
+simulator with a fully-specified oracle reward. A real deployment has no
+oracle — what it has is logged data from a **known logging policy**,
+which here is exactly known by construction: literally uniform-random
+over the catalog, so a logged draw lands in a given top-$k$ slate with
+known probability $k/N$.
+
+$$
+\hat{V}_{\text{IPS}} = \frac{1}{n}\sum_{t=1}^{n} \frac{\mathbb{1}[a_t \in \pi(x_t)]}{k/N}\, r_t, \qquad
+\hat{V}_{\text{DR}} = \frac{1}{n}\sum_{t=1}^{n} \left(\bar{r}_{\pi(x_t)} + \frac{\mathbb{1}[a_t \in \pi(x_t)]}{k/N}\big(r_t - \hat{r}(x_t,a_t)\big)\right)
+$$
+
+$\pi(x_t)$ is ORBIT's top-$k$ slate for context $x_t$; $a_t$ is the
+logging policy's actual random draw; $r_t$ its observed reward
+(watch-ratio); $\hat r(x_t,a_t)$ the ranker's own predicted reward for
+that draw (the "direct method"); $\bar r_{\pi(x_t)}$ its mean predicted
+reward over the slate. IPS (generalizing the replay method of Li, Chu,
+Langford & Wang, WSDM 2011) is unbiased but high-variance when $k/N$ is
+small — 0.7% in this repo's default setup, so most logged rows are
+discarded and confidence intervals stay wide. Doubly Robust (Dudik,
+Langford & Li, ICML 2011) adds the direct-method term above and keeps
+the same unbiasedness guarantee with materially lower variance whenever
+the reward model is reasonably calibrated.
+
+Both are reported with a user-level bootstrap 95% CI — resampling whole
+users with replacement, not individual swipes, since swipes within one
+session are correlated:
+
+$$
+\text{CI}_{95\%} = \big[\, \hat{V}^{(2.5\%)},\ \hat{V}^{(97.5\%)} \,\big], \qquad
+\hat{V}^{(b)} = \text{estimator applied to rows of users resampled with replacement}, \quad b = 1, \dots, 800
+$$
+
+See [docs/RESEARCH.md §5.3](docs/RESEARCH.md) for measured numbers and
+the honest caveats — including that DR's correction term can legitimately
+push a point estimate or CI bound outside the reward's natural range when
+matches are rare, which is an expected property of the estimator, not a
+bug.
+
 ## Measured results
 
 On a held-out slice of simulated users, never touched during training or
@@ -381,6 +455,11 @@ intent calibration, after a short warm-up:
 
 (Exact numbers vary slightly by seed — run `scripts/run_demo.py` or the
 dashboard's Offline Evaluation tab to reproduce.)
+
+The same tab also runs the off-policy comparison above from logged data
+alone; expect a wide confidence interval on plain IPS and a visibly
+tighter one on doubly robust — that gap, not a single point number, is
+the result worth looking at.
 
 ## Quickstart
 

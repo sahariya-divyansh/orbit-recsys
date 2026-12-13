@@ -30,7 +30,8 @@ orbit/
     loaders.py           Real-data bridge: KuaiRec CSVs -> the same schema
   embeddings/
     two_tower.py         Retrieval model: user tower + item tower,
-                        in-batch sampled-softmax training
+                        in-batch sampled-softmax training + periodic
+                        hard-negative mining (RESEARCH.md §5.1)
     content_encoder.py   Research Problem D: gated multimodal fusion +
                         contrastive training on near-duplicate groups
   modules/                Research Problems A, B, C, E, F — see RESEARCH.md
@@ -42,7 +43,8 @@ orbit/
   ranking/
     multitask_ranker.py   Late-stage ranker: shared trunk + 6 heads
                         (watch_ratio, like, share, comment, follow, skip),
-                        uncertainty-weighted multi-task loss
+                        uncertainty-weighted multi-task loss + a same-
+                        session BPR pairwise auxiliary loss (RESEARCH.md §5.2)
     scoring.py             S(u,v): the six-term formula, wired to every
                         module above
   retrieval/
@@ -59,11 +61,14 @@ orbit/
     offline_eval.py         ORBIT vs. popularity-baseline comparison on
                         held-out users, oracle-relevance-labeled
     weight_tuning.py        Optuna Bayesian optimization of the 6 S(u,v) weights
+    off_policy.py            Counterfactual (IPS / doubly robust) policy
+                        value estimation from logged data alone, no oracle
+                        (RESEARCH.md §5.3)
 
 dashboard/app.py          Streamlit dashboard (5 tabs — see below)
 scripts/run_demo.py       CLI walkthrough, no browser needed
 scripts/download_real_data.sh   Manual instructions for real datasets
-tests/                     41 tests; several are regression tests for
+tests/                     52 tests; several are regression tests for
                         real bugs found while building this (see below)
 ```
 
@@ -114,6 +119,11 @@ From those logs:
    oracle with zero signal is not a fair test of *any* personalized
    method — see the regression test below for what happens if you skip
    the warm-up).
+8. `eval/off_policy.py::run_off_policy_comparison` re-estimates ORBIT's
+   value a second way — from logged swipes alone, with no oracle
+   relevance label — using inverse propensity scoring and doubly robust
+   estimation (RESEARCH.md §5.3). This is the honest version of step 7:
+   a real deployment never has an oracle, only logs.
 
 ## Bugs found while building this (and why they're left documented)
 
@@ -167,8 +177,9 @@ back silently:
    per-task weights, multimodal gate weights, cold-start bandit posterior.
 4. **Research Problems** — A-F, each with its method and this run's
    measured result.
-5. **Offline Evaluation** — ORBIT vs. popularity bar charts, plus a live
-   Optuna weight-tuning run.
+5. **Offline Evaluation** — ORBIT vs. popularity bar charts, a live
+   Optuna weight-tuning run, and an off-policy (IPS / doubly robust)
+   counterfactual value estimate with bootstrap confidence intervals.
 
 ## Extending this
 

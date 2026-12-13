@@ -160,7 +160,88 @@ Three deliberate choices, in order:
    research module's score is checked against a label the simulator
    knows and the model doesn't get to see — see `tests/` for all of it.
 
-## 5. What this project is not claiming
+## 5. Pushing past the baseline formula
+
+The six-term `S(u,v)` formula and the pointwise multi-task ranker behind
+it are a solid, interpretable baseline — but "use every algorithm and
+mathematics problem to make the best algorithm" doesn't stop there.
+Three additions push the system closer to what a real recsys team would
+actually reach for next, each picked because it addresses a specific,
+nameable weakness in what came before it rather than being added for its
+own sake.
+
+### 5.1 Hard-negative mining for retrieval
+
+Random in-batch negatives (the original training setup) are
+overwhelmingly *easy* — a cooking video is a trivial negative against a
+random dashcam clip, and the two-tower model stops learning much from
+them after the first few epochs. `orbit/embeddings/two_tower.py::mine_hard_negatives`
+periodically re-embeds a sample of the catalog with the *current* model,
+picks a few random pivot items, and takes their current nearest
+neighbors as a shared hard-negative set mixed into every batch's softmax
+denominator for the next training window (semi-hard mining, in the
+spirit of FaceNet's triplet mining and the explicit "random + hard
+negatives" mixing Facebook's embedding-based-retrieval paper describes
+for production two-tower systems). This directly strengthens exactly the
+embedding space Research Problem C's repetition detection depends on —
+hard negatives *are*, by construction, similar-but-distinct items.
+
+### 5.2 Pairwise ranking loss (BPR)
+
+The multi-task ranker's six heads are all **pointwise** — each item is
+scored independently. That's the wrong objective for a ranker in the
+strict sense: a model can get every item's absolute score slightly wrong
+while never misordering a single pair, or vice versa, and pointwise loss
+can't tell the difference. `orbit/ranking/multitask_ranker.py::bpr_pairwise_loss`
+adds Bayesian Personalized Ranking (Rendle et al., UAI 2009) as a small,
+fixed-weight auxiliary term: for every pair of candidates from the
+*same* session with a real watch-ratio difference, it penalizes the
+model directly for predicting the wrong relative order. `train_ranker`
+now also reports `val_pairwise_accuracy` — the fraction of same-session
+pairs ranked correctly — as a second, more directly interpretable
+measure of ranking quality than the raw regression/classification
+losses alone.
+
+### 5.3 Off-policy (counterfactual) evaluation
+
+`orbit/eval/offline_eval.py`'s NDCG/Recall comparison is honest, but only
+*because* this is a simulator with a fully-specified oracle reward
+model. A real system has no oracle. What it typically does have is a
+**known logging policy** — and here, by construction
+(`orbit/pipeline/train_all.py`), that policy is exactly known: literally
+uniform-random over the whole catalog. `orbit/eval/off_policy.py` uses
+that fact to estimate ORBIT's value *without any oracle at all*, the
+same counterfactual-evaluation problem production ad and news-ranking
+systems solve routinely:
+
+- **Inverse Propensity Scoring (IPS)**, generalizing the "replay method"
+  (Li, Chu, Langford & Wang, WSDM 2011) from top-1 arm selection to a
+  top-k slate: a logged swipe counts only if the logging policy's actual
+  (random) draw happens to land inside ORBIT's top-k for that context,
+  reweighted by the inverse of the known chance of that happening (k/N).
+  Unbiased, but high variance — with a 1,500-video catalog and k=10,
+  that chance is 0.7% per swipe, so most logged data is simply discarded
+  and confidence intervals stay wide unless there's a lot of it. This is
+  not a bug in the estimator; it is IPS's well-documented weak point.
+- **Doubly Robust (DR) estimation** (Dudik, Langford & Li, ICML 2011)
+  fixes exactly that: it adds a "direct method" baseline — the trained
+  ranker's own predicted reward for the slate it actually chose — and
+  uses the IPS term only as a correction on the rows where a match does
+  occur. It stays unbiased under the same propensity argument as IPS
+  even if the reward model is a mediocre fit, and has materially lower
+  variance whenever the reward model is roughly calibrated. (It can also
+  produce a point estimate or confidence bound outside a reward's
+  natural range when matches are very rare — a known, expected property
+  of the correction term's structure, not a clipped-away artifact.)
+
+Both are reported with a user-level (block) bootstrap confidence
+interval, since swipes within one session are correlated and a plain
+swipe-level bootstrap would understate the true uncertainty. This is
+deliberately kept as a *second, independent* check alongside the
+existing oracle-based comparison, not a replacement for it — see the
+honesty note in `orbit/eval/off_policy.py`'s own module docstring.
+
+## 6. What this project is not claiming
 
 - Not a reverse-engineering of Instagram's, TikTok's, or YouTube's actual
   proprietary ranking systems — those are private, and nothing here uses
@@ -184,4 +265,8 @@ Three deliberate choices, in order:
 - Arevalo et al., [Gated Multimodal Units for Information Fusion](https://arxiv.org/abs/1702.01992), ICLR Workshop 2017
 - Kendall, Gal & Cipolla, [Multi-Task Learning Using Uncertainty to Weigh Losses](https://arxiv.org/abs/1705.07115), CVPR 2018
 - Chapelle & Li, [An Empirical Evaluation of Thompson Sampling](https://papers.nips.cc/paper/2011/hash/e53a0a2978c28872a4505bdb51db06dc-Abstract.html), NeurIPS 2011
+- Huang et al., [Embedding-based Retrieval in Facebook Search](https://arxiv.org/abs/2006.11632), KDD 2020 (hard-negative mining for two-tower retrieval)
+- Rendle et al., [BPR: Bayesian Personalized Ranking from Implicit Feedback](https://arxiv.org/abs/1205.2618), UAI 2009
+- Li, Chu, Langford & Wang, [Unbiased Offline Evaluation of Contextual-bandit-based News Article Recommendation Algorithms](https://arxiv.org/abs/1003.5956), WSDM 2011 (the "replay method" / IPS)
+- Dudik, Langford & Li, [Doubly Robust Policy Evaluation and Learning](https://arxiv.org/abs/1103.4601), ICML 2011
 - NPR, [Jury finds Meta and Google negligent in social media harms trial](https://www.npr.org/2026/03/25/nx-s1-5746125/meta-google-social-media-addiction-trial) (March 2026)
