@@ -93,6 +93,23 @@ pinned by a regression test).
 
 ## Neural network architecture
 
+<p align="center">
+  <img src="assets/network_art.png" alt="ORBIT multi-task ranker, rendered from its own trained weights" width="100%">
+</p>
+
+Not a stock illustration — this is the actual ranker, trained on a fresh
+simulated run, with every drawn edge's brightness and color set by the
+real sign and magnitude of that trained weight (layers are subsampled to
+a legible number of neurons for drawing; nothing about the connection
+strengths is fabricated). Regenerate it yourself:
+
+```bash
+python scripts/render_network_art.py --out assets/network_art.png
+```
+
+The diagrams below are the same network, drawn as a precise technical
+spec instead of a rendering of specific weights.
+
 ### Two-tower retrieval
 
 ```mermaid
