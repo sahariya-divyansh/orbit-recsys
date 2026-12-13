@@ -1,0 +1,11 @@
+[project]
+name = "orbit-recsys"
+version = "0.1.0"
+description = "ORBIT — an open research implementation of a short-video recommendation stack: multi-stage retrieval, a multi-task neural ranker, six research modules, and a transparent scoring formula."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
